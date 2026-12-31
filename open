@@ -1,0 +1,94 @@
+# pip install playwright requests && python -m playwright install chromium
+import requests, time
+from playwright.sync_api import sync_playwright
+
+# ---------- КОНФИГ ----------
+TOKEN    = "ТОКЕН_ОТ_BOTFATHER"
+CHAT_ID  = "ВАШ_CHAT_ID"
+EVENT_URL = "https://russia.ru/events/multizanrovyi-spektakl-shhelkuncik"
+LOGIN_EMAIL = "ваша@почта.ru"     # тот же аккаунт, что на russia.ru
+LOGIN_PASSWORD = "ваш_пароль"
+CHECK_INTERVAL = 25               # сек. между проверками: места разбирают быстро
+# ---------------------------
+
+def notify(text):
+    try:
+        requests.get(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                     params={"chat_id": CHAT_ID, "text": text}, timeout=15)
+    except Exception as e:
+        print("Уведомление не ушло:", e)
+
+def login(page):
+    if "Зарегистрироваться на событие могут авторизованные" not in page.inner_text("body"):
+        return True  # уже вошли
+    btn = page.locator("button:has-text('Войти'), a:has-text('Войти в аккаунт')").first
+    btn.click()
+    page.fill("input[type=email]", LOGIN_EMAIL)
+    page.fill("input[type=password]", LOGIN_PASSWORD)
+    page.locator("button:has-text('Войти')").last.click()
+    page.wait_for_timeout(3000)
+    page.goto(EVENT_URL, timeout=30000)
+    return "Зарегистрироваться на событие могут авторизованные" not in page.inner_text("body")
+
+def status(page):
+    body = page.inner_text("body")
+    if "Регистрация скоро начнется" in body:
+        return "wait"
+    if "свободных мест нет" in body:
+        return "full"
+    if page.locator("button:has-text('Зарегистрироваться')").first.is_enabled():
+        return "open"
+    return "unknown"
+
+def register(page):
+    page.locator("button:has-text('Зарегистрироваться')").first.click()
+    page.wait_for_timeout(1500)
+    # Подтверждаем регистрацию, если сайт спрашивает
+    conf = page.locator("button:has-text('Подтверждаю регистрацию')")
+    if conf.count() > 0:
+        conf.first.click()
+    page.wait_for_timeout(5000)
+    body = page.inner_text("body")
+    page.screenshot(path="result.png", full_page=True)
+    if "ВАША ЗАЯВКА ПРИНЯТА" in body or "Заявка отправлена" in body:
+        return "ok"
+    if "очереди" in body or "Обрабатываем вашу заявку" in body:
+        return "queue"
+    if "свободных мест нет" in body:
+        # мест не осталось — встаём в лист ожидания
+        page.locator("button:has-text('ОК')").first.click()
+        return "full"
+    return "fail"
+
+notify("🤖 Слежу за «Щелкунчиком»: " + EVENT_URL)
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True)
+    page = browser.new_page()
+    page.goto(EVENT_URL, timeout=30000)
+    if not login(page):
+        notify("⚠️ Не удалось войти в аккаунт russia.ru — проверьте почту и пароль в конфиге.")
+        browser.close()
+        raise SystemExit
+
+    while True:
+        try:
+            page.reload(timeout=30000)
+            s = status(page)
+            if s == "open":
+                notify("⚡ Регистрация открыта — подаю заявку!")
+                r = register(page)
+                if r in ("ok", "queue"):
+                    notify("✅ Заявка отправлена. Проверьте личный кабинет и почту.")
+                    break
+                elif r == "full":
+                    notify("😔 Мест не осталось (возможно, разобрали за секунды). Хотите — встанем в лист ожидания?")
+                else:
+                    notify("⚠️ Что-то пошло не так — гляньте скриншот result.png.")
+                    break
+            elif s == "full":
+                notify(" disappointing мест нет, но можно записаться в лист ожидания — скажите, если нужно.")
+                break
+        except Exception as e:
+            print("Ошибка цикла:", e)
+        time.sleep(CHECK_INTERVAL)
+    browser.close()
